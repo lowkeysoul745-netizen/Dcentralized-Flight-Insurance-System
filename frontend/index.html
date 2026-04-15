@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Flight Delay Insurance</title>
+    <link rel="stylesheet" href="/frontend/styles.css" />
+    <script src="/node_modules/ethers/dist/ethers.umd.min.js"></script>
+    <script defer src="/frontend/app.js"></script>
+  </head>
+  <body>
+    <div class="shell">
+      <header class="hero">
+        <div>
+          <p class="eyebrow">Decentralized Flight Delay Insurance</p>
+          <h1>Buy coverage, invest liquidity, and file claims from one dashboard.</h1>
+          <p class="lede">
+            This frontend is wired for the current contract model: investor pool,
+            oracle-backed claims, policy tiers, locked liquidity, and treasury fee split.
+          </p>
+        </div>
+        <div class="hero-card">
+          <div class="status-row">
+            <span>Wallet</span>
+            <strong id="walletStatus">Disconnected</strong>
+          </div>
+          <div class="status-row">
+            <span>Network</span>
+            <strong id="networkStatus">Unknown</strong>
+          </div>
+          <button id="connectButton" class="primary">Connect MetaMask</button>
+        </div>
+      </header>
+
+      <main class="grid">
+        <section class="panel wide">
+          <div class="panel-head">
+            <div>
+              <p class="eyebrow">Setup</p>
+              <h2>Contract Connection</h2>
+            </div>
+            <button id="refreshAllButton" class="ghost">Refresh Dashboard</button>
+          </div>
+          <form id="configForm" class="form-grid">
+            <label>
+              <span>Insurance Contract Address</span>
+              <input
+                id="contractAddress"
+                type="text"
+                placeholder="0x..."
+                autocomplete="off"
+              />
+            </label>
+            <div class="inline-actions">
+              <button type="submit" class="primary">Save And Load</button>
+              <button type="button" id="loadLatestButton" class="ghost">Load Latest Deployment</button>
+              <button type="button" id="clearConfigButton" class="ghost">Clear</button>
+            </div>
+          </form>
+          <p class="hint">
+            The app reads the oracle and treasury addresses directly from the insurance contract.
+            After you run the deploy script, paste the deployed insurance address here once.
+          </p>
+        </section>
+
+        <section class="panel">
+          <p class="eyebrow">Protocol</p>
+          <h2>Pool Snapshot</h2>
+          <div class="stats" id="poolStats">
+            <article>
+              <span>Total Pool</span>
+              <strong id="poolBalance">-</strong>
+            </article>
+            <article>
+              <span>Available</span>
+              <strong id="availableLiquidity">-</strong>
+            </article>
+            <article>
+              <span>Locked</span>
+              <strong id="lockedLiquidity">-</strong>
+            </article>
+            <article>
+              <span>Total Shares</span>
+              <strong id="totalShares">-</strong>
+            </article>
+          </div>
+        </section>
+
+        <section class="panel">
+          <p class="eyebrow">Protocol</p>
+          <h2>Addresses</h2>
+          <dl class="keyvals">
+            <div>
+              <dt>Insurance</dt>
+              <dd id="insuranceAddressView">-</dd>
+            </div>
+            <div>
+              <dt>Oracle</dt>
+              <dd id="oracleAddressView">-</dd>
+            </div>
+            <div>
+              <dt>Treasury</dt>
+              <dd id="treasuryAddressView">-</dd>
+            </div>
+          </dl>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <div>
+              <p class="eyebrow">Policy</p>
+              <h2>Buy Coverage</h2>
+            </div>
+          </div>
+          <form id="buyPolicyForm" class="stack">
+            <label>
+              <span>Flight</span>
+              <select id="flightSelect"></select>
+            </label>
+            <div class="dual">
+              <label>
+                <span>Tier</span>
+                <select id="tierSelect">
+                  <option value="0">Basic</option>
+                  <option value="1">Premium</option>
+                </select>
+              </label>
+              <label>
+                <span>Premium (ETH)</span>
+                <input id="premiumInput" type="number" value="0.01" readonly />
+              </label>
+            </div>
+            <p class="hint">Basic costs 0.01 ETH. Premium costs 0.025 ETH.</p>
+            <label>
+              <span>IPFS CID</span>
+              <input id="ipfsCidInput" type="text" placeholder="Optional proof CID" />
+            </label>
+            <div class="flight-meta" id="flightMeta">Select a flight to load its departure time.</div>
+            <button type="submit" class="primary">Buy Policy</button>
+          </form>
+        </section>
+
+        <section class="panel">
+          <p class="eyebrow">Claim</p>
+          <h2>File Claim</h2>
+          <form id="claimForm" class="stack">
+            <label>
+              <span>Policy ID</span>
+              <input id="claimPolicyId" type="number" min="0" placeholder="0" />
+            </label>
+            <button type="submit" class="primary">File Claim</button>
+          </form>
+        </section>
+
+        <section class="panel">
+          <p class="eyebrow">Investor</p>
+          <h2>Invest</h2>
+          <form id="investForm" class="stack">
+            <label>
+              <span>Amount (ETH)</span>
+              <input id="investAmount" type="number" min="0.0001" step="0.0001" value="1" />
+            </label>
+            <button type="submit" class="primary">Invest In Pool</button>
+          </form>
+        </section>
+
+        <section class="panel">
+          <p class="eyebrow">Investor</p>
+          <h2>Withdraw</h2>
+          <form id="withdrawForm" class="stack">
+            <label>
+              <span>Share Amount</span>
+              <input id="withdrawShares" type="number" min="1" step="1" placeholder="1000000000000000000" />
+            </label>
+            <button type="submit" class="primary">Withdraw Shares</button>
+          </form>
+          <p class="hint">Shares are tracked in wei-like units. Use the value shown in “Your Shares”.</p>
+        </section>
+
+        <section class="panel">
+          <p class="eyebrow">Wallet</p>
+          <h2>Your Position</h2>
+          <div class="stats compact">
+            <article>
+              <span>Your Shares</span>
+              <strong id="userShares">-</strong>
+            </article>
+            <article>
+              <span>Your Policies</span>
+              <strong id="userPolicyCount">-</strong>
+            </article>
+          </div>
+        </section>
+
+        <section class="panel wide">
+          <div class="panel-head">
+            <div>
+              <p class="eyebrow">Wallet</p>
+              <h2>Your Policies</h2>
+            </div>
+          </div>
+          <div id="policyTableWrap" class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Flight</th>
+                  <th>Tier</th>
+                  <th>Departure</th>
+                  <th>Status</th>
+                  <th>Max Payout</th>
+                </tr>
+              </thead>
+              <tbody id="policyRows">
+                <tr>
+                  <td colspan="6" class="muted">Connect wallet and load a contract.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel wide">
+          <div class="panel-head">
+            <div>
+              <p class="eyebrow">Activity</p>
+              <h2>Event Log</h2>
+            </div>
+          </div>
+          <div id="activityLog" class="log"></div>
+        </section>
+      </main>
+    </div>
+  </body>
+</html>

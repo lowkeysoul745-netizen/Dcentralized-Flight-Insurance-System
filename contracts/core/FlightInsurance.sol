@@ -1,194 +1,334 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-// ReentrancyGuard prevents re-entrancy attacks on ETH transfers.
-// Ownable restricts admin functions (like manualPayout) to the contract owner.
-import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import "@openzeppelin/contracts/access/Ownable.sol";
+import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+
+interface IFlightOracle {
+    function getFlightDelay(bytes32 flightId)
+        external
+        view
+        returns (uint256 delaySeconds, bool cancelled);
+}
 
 /**
  * @title FlightInsurance
- * @notice MVP parametric flight delay insurance contract.
- *         Phase 1: buy a policy, owner triggers payout manually.
- *         Phase 3: manualPayout will be replaced by oracle automation.
+ * @notice Parametric flight delay insurance with a pooled-liquidity model.
  */
 contract FlightInsurance is ReentrancyGuard, Ownable {
+    enum PolicyStatus {
+        Active,
+        Claimed,
+        Expired
+    }
 
-    // ─── Types ───────────────────────────────────────────────────────────────
-
-    enum PolicyStatus { Active, Claimed, Expired }
+    enum PolicyTier {
+        Basic,
+        Premium
+    }
 
     struct Policy {
         uint256 policyId;
-        address insured;       // wallet that bought the policy
-        string  flightId;      // e.g. "AA123"
-        uint256 flightDate;    // UNIX timestamp of scheduled departure
-        uint256 premium;       // ETH paid by user (wei)
-        uint256 payoutAmount;  // ETH claimable on delay (wei)
+        address insured;
+        bytes32 flightId;
+        uint256 departureTime;
+        uint256 premium;
+        uint256 payoutAmount;
         PolicyStatus status;
-        string  ipfsCid;       // Phase 4: ticket proof stored on IPFS
+        PolicyTier tier;
+        string ipfsCid;
     }
 
-    // ─── State ────────────────────────────────────────────────────────────────
+    uint256 public constant BASIS = 10_000;
+    uint256 public constant BASIC_PREMIUM = 0.01 ether;
+    uint256 public constant PREMIUM_PREMIUM = 0.025 ether;
+    uint256 public constant BASIC_BASE_COVERAGE = 0.01 ether;
+    uint256 public constant PREMIUM_BASE_COVERAGE = 0.025 ether;
+    uint256 public constant TREASURY_FEE_BPS = 2000;
+    uint256 public constant POOL_FEE_BPS = 8000;
+    uint256 public constant EXPIRY_WINDOW = 30 days;
+    uint256 public constant DEMO_CLAIM_DELAY = 10 seconds;
 
     uint256 public nextPolicyId;
-    uint256 public constant MIN_PREMIUM = 0.001 ether;
-    uint256 public constant PAYOUT_MULTIPLIER = 5; // payout = premium × 5
-    uint256 public platformFeePercent = 10;        // 10% of premium goes to owner
+    uint256 public platformFeePercent = 10;
+    uint256 public totalShares;
+    uint256 public lockedLiquidity;
 
-    // policyId → Policy
+    IFlightOracle public oracle;
+    address public treasury;
+
     mapping(uint256 => Policy) public policies;
-
-    // insured address → list of their policy IDs
     mapping(address => uint256[]) public userPolicies;
-
-    // ─── Events ───────────────────────────────────────────────────────────────
+    mapping(address => uint256) public shares;
 
     event PolicyPurchased(
         uint256 indexed policyId,
         address indexed insured,
-        string flightId,
+        bytes32 flightId,
+        PolicyTier tier,
         uint256 premium,
-        uint256 payoutAmount
+        uint256 maxPayout
     );
 
-    event PayoutExecuted(
+    event ClaimFiled(
+        uint256 indexed policyId,
+        bytes32 flightId,
+        uint256 delaySeconds
+    );
+
+    event ClaimPaid(
         uint256 indexed policyId,
         address indexed insured,
-        uint256 amount
+        uint256 payoutAmount,
+        uint256 delaySeconds
     );
 
-    event FundsDeposited(address indexed sender, uint256 amount);
+    event PolicyExpired(uint256 indexed policyId);
 
-    // ─── Constructor ──────────────────────────────────────────────────────────
+    event Invested(
+        address indexed investor,
+        uint256 ethAmount,
+        uint256 sharesIssued
+    );
 
-    // Ownable(msg.sender) sets the deployer as the initial owner.
-    constructor() Ownable(msg.sender) {}
+    event Withdrawn(
+        address indexed investor,
+        uint256 ethAmount,
+        uint256 sharesBurned
+    );
 
-    // ─── Core Functions ───────────────────────────────────────────────────────
+    constructor(address oracle_, address treasury_) Ownable(msg.sender) {
+        require(oracle_ != address(0), "Oracle required");
+        require(treasury_ != address(0), "Treasury required");
+        oracle = IFlightOracle(oracle_);
+        treasury = treasury_;
+    }
 
-    /**
-     * @notice Purchase a flight delay insurance policy.
-     * @param _flightId   IATA flight code, e.g. "AA123"
-     * @param _flightDate UNIX timestamp of scheduled departure
-     * @param _ipfsCid    IPFS CID of the uploaded ticket (empty string in MVP)
-     *
-     * The user sends ETH as the premium. The payout is automatically calculated
-     * as premium × PAYOUT_MULTIPLIER. The contract must hold enough ETH to
-     * cover payouts — liquidity pool (Phase 2) will handle this properly.
-     */
     function buyPolicy(
-        string calldata _flightId,
-        uint256 _flightDate,
+        bytes32 _flightId,
+        PolicyTier _tier,
         string calldata _ipfsCid
     ) external payable nonReentrant {
-        // --- Input Validation ---
-        require(msg.value >= MIN_PREMIUM, "Premium too low");
-        require(bytes(_flightId).length > 0, "Flight ID required");
-        require(_flightDate > block.timestamp, "Flight date must be in future");
+        require(_flightId != bytes32(0), "Flight ID required");
+        require(msg.value == getRequiredPremium(_tier), "Incorrect premium");
 
-        uint256 payout = msg.value * PAYOUT_MULTIPLIER;
+        uint256 payout = getMaxPayout(_tier);
+        uint256 departureTime = block.timestamp + DEMO_CLAIM_DELAY;
+        uint256 platformFee = (msg.value * platformFeePercent) / 100;
+        uint256 treasuryShare = (platformFee * TREASURY_FEE_BPS) / BASIS;
 
-        // In MVP we do a simple solvency check: contract balance after receiving
-        // premium must be enough to cover this payout.
-        // Phase 2 will replace this with a proper liquidity pool check.
-        require(
-            address(this).balance >= payout,
-            "Insufficient pool liquidity"
-        );
+        if (treasuryShare > 0) {
+            (bool sent, ) = treasury.call{value: treasuryShare}("");
+            require(sent, "Treasury fee failed");
+        }
+
+        require(availableLiquidity() >= payout, "Insufficient pool liquidity");
 
         uint256 policyId = nextPolicyId++;
-
         policies[policyId] = Policy({
-            policyId:     policyId,
-            insured:      msg.sender,
-            flightId:     _flightId,
-            flightDate:   _flightDate,
-            premium:      msg.value,
+            policyId: policyId,
+            insured: msg.sender,
+            flightId: _flightId,
+            departureTime: departureTime,
+            premium: msg.value,
             payoutAmount: payout,
-            status:       PolicyStatus.Active,
-            ipfsCid:      _ipfsCid
+            status: PolicyStatus.Active,
+            tier: _tier,
+            ipfsCid: _ipfsCid
         });
 
         userPolicies[msg.sender].push(policyId);
+        lockedLiquidity += payout;
 
-        // Collect platform fee
-        uint256 fee = (msg.value * platformFeePercent) / 100;
-        if (fee > 0) {
-            (bool sent, ) = owner().call{value: fee}("");
-            require(sent, "Fee transfer failed");
-        }
-
-        emit PolicyPurchased(policyId, msg.sender, _flightId, msg.value, payout);
+        emit PolicyPurchased(
+            policyId,
+            msg.sender,
+            _flightId,
+            _tier,
+            msg.value,
+            payout
+        );
     }
 
-    /**
-     * @notice Admin triggers a payout for a verified delay.
-     * @dev Phase 3 will make this automatic via Chainlink oracle.
-     *      Only the contract owner can call this.
-     * @param _policyId The ID of the policy to pay out.
-     */
-    function manualPayout(uint256 _policyId)
-        external
-        onlyOwner
-        nonReentrant
-    {
+    function invest() external payable {
+        require(msg.value > 0, "Must send ETH");
+
+        uint256 availablePoolBefore = (address(this).balance - msg.value) -
+            lockedLiquidity;
+        uint256 newShares;
+
+        if (totalShares == 0 || availablePoolBefore == 0) {
+            newShares = msg.value;
+        } else {
+            newShares = (msg.value * totalShares) / availablePoolBefore;
+        }
+
+        shares[msg.sender] += newShares;
+        totalShares += newShares;
+
+        emit Invested(msg.sender, msg.value, newShares);
+    }
+
+    function withdraw(uint256 shareAmount) external nonReentrant {
+        require(shares[msg.sender] >= shareAmount, "Insufficient shares");
+        require(
+            totalShares > shareAmount || lockedLiquidity == 0,
+            "Locked liquidity remains"
+        );
+
+        uint256 availablePool = availableLiquidity();
+        uint256 ethOut = (shareAmount * availablePool) / totalShares;
+        require(ethOut > 0, "Nothing to withdraw");
+
+        shares[msg.sender] -= shareAmount;
+        totalShares -= shareAmount;
+
+        (bool sent, ) = msg.sender.call{value: ethOut}("");
+        require(sent, "Withdraw failed");
+
+        emit Withdrawn(msg.sender, ethOut, shareAmount);
+    }
+
+    function fileClaim(uint256 _policyId) external nonReentrant {
         Policy storage policy = policies[_policyId];
 
         require(policy.insured != address(0), "Policy does not exist");
-        require(policy.status == PolicyStatus.Active, "Policy not active");
-        require(
-            address(this).balance >= policy.payoutAmount,
-            "Insufficient balance for payout"
+        require(msg.sender == policy.insured, "Not policy owner");
+        require(policy.status == PolicyStatus.Active, "Policy not claimable");
+        require(block.timestamp >= policy.departureTime, "Flight not yet departed");
+
+        (uint256 delaySeconds, bool cancelled) = oracle.getFlightDelay(
+            policy.flightId
         );
 
-        // Update state BEFORE transfer (Checks-Effects-Interactions pattern)
-        policy.status = PolicyStatus.Claimed;
+        uint256 effectiveDelay = cancelled ? 24 hours : delaySeconds;
+        uint256 payout = computePayout(policy.tier, effectiveDelay);
 
-        (bool sent, ) = policy.insured.call{value: policy.payoutAmount}("");
+        emit ClaimFiled(_policyId, policy.flightId, effectiveDelay);
+
+        require(payout > 0, "Delay below payout threshold");
+        require(address(this).balance >= payout, "Insufficient pool liquidity");
+
+        policy.status = PolicyStatus.Claimed;
+        lockedLiquidity -= policy.payoutAmount;
+
+        (bool sent, ) = policy.insured.call{value: payout}("");
         require(sent, "Payout transfer failed");
 
-        emit PayoutExecuted(_policyId, policy.insured, policy.payoutAmount);
+        emit ClaimPaid(_policyId, policy.insured, payout, effectiveDelay);
     }
 
-    // ─── View Functions ───────────────────────────────────────────────────────
+    function expirePolicy(uint256 _policyId) external {
+        Policy storage policy = policies[_policyId];
 
-    /// @notice Get a policy by ID.
+        require(policy.insured != address(0), "Policy does not exist");
+        require(policy.status == PolicyStatus.Active, "Not active");
+        require(
+            block.timestamp > policy.departureTime + EXPIRY_WINDOW,
+            "Not expired yet"
+        );
+
+        policy.status = PolicyStatus.Expired;
+        lockedLiquidity -= policy.payoutAmount;
+
+        emit PolicyExpired(_policyId);
+    }
+
     function getPolicy(uint256 _policyId)
-        external view
+        external
+        view
         returns (Policy memory)
     {
         require(policies[_policyId].insured != address(0), "Not found");
         return policies[_policyId];
     }
 
-    /// @notice Get all policy IDs belonging to a user.
     function getUserPolicies(address _user)
-        external view
+        external
+        view
         returns (uint256[] memory)
     {
         return userPolicies[_user];
     }
 
-    /// @notice Contract ETH balance (the pool in MVP).
     function poolBalance() external view returns (uint256) {
         return address(this).balance;
     }
 
-    // ─── Admin ────────────────────────────────────────────────────────────────
-
-    /// @notice Owner deposits ETH to fund the liquidity pool.
-    function depositLiquidity() external payable onlyOwner {
-        require(msg.value > 0, "Must send ETH");
-        emit FundsDeposited(msg.sender, msg.value);
+    function availableLiquidity() public view returns (uint256) {
+        return address(this).balance - lockedLiquidity;
     }
 
-    /// @notice Update platform fee (capped at 20%).
+    function getTimeMultiplierBps(uint256 delaySeconds)
+        public
+        pure
+        returns (uint256)
+    {
+        uint256 hoursDelayed = delaySeconds / 3600;
+        if (hoursDelayed < 2) return 0;
+        if (hoursDelayed < 4) return 2500;
+        if (hoursDelayed < 6) return 5000;
+        if (hoursDelayed < 12) return 7500;
+        if (hoursDelayed < 24) return 10000;
+        return 12500;
+    }
+
+    function getTierMultiplierBps(PolicyTier tier)
+        public
+        pure
+        returns (uint256)
+    {
+        if (tier == PolicyTier.Premium) {
+            return 25000;
+        }
+        return 10000;
+    }
+
+    function getBaseCoverage(PolicyTier tier)
+        public
+        pure
+        returns (uint256)
+    {
+        if (tier == PolicyTier.Premium) {
+            return PREMIUM_BASE_COVERAGE;
+        }
+        return BASIC_BASE_COVERAGE;
+    }
+
+    function getRequiredPremium(PolicyTier tier)
+        public
+        pure
+        returns (uint256)
+    {
+        if (tier == PolicyTier.Premium) {
+            return PREMIUM_PREMIUM;
+        }
+        return BASIC_PREMIUM;
+    }
+
+    function computePayout(PolicyTier tier, uint256 delaySeconds)
+        public
+        pure
+        returns (uint256)
+    {
+        uint256 base = getBaseCoverage(tier);
+        uint256 timeMultiplier = getTimeMultiplierBps(delaySeconds);
+        uint256 tierMultiplier = getTierMultiplierBps(tier);
+        return (base * timeMultiplier * tierMultiplier) / (BASIS * BASIS);
+    }
+
+    function getMaxPayout(PolicyTier tier)
+        public
+        pure
+        returns (uint256)
+    {
+        return computePayout(tier, 24 hours);
+    }
+
     function setPlatformFee(uint256 _percent) external onlyOwner {
         require(_percent <= 20, "Fee too high");
         platformFeePercent = _percent;
     }
 
-    // Allow contract to receive plain ETH transfers.
     receive() external payable {}
 }
